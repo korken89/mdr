@@ -99,8 +99,8 @@ pub fn github_css() -> String {
     };
 
     format!(
-        "@media (prefers-color-scheme: dark) {{\n    :root {{ {dark} }}\n}}\n\
-         @media (prefers-color-scheme: light) {{\n    :root {{ {light} }}\n}}\n\
+        "@media (prefers-color-scheme: dark) {{\n    :root {{ {dark} }}\n    [data-mdr-scheme=\"light\"] {{ display: none; }}\n    [data-mdr-scheme=\"dark\"] {{ display: revert; }}\n}}\n\
+         @media (prefers-color-scheme: light) {{\n    :root {{ {light} }}\n    [data-mdr-scheme=\"dark\"] {{ display: none; }}\n    [data-mdr-scheme=\"light\"] {{ display: revert; }}\n}}\n\
          :root {{ --base-font-size: {base}px; --code-font-size: {code}%; \
          --line-height: {line}; }}\n{headings}{rest}{cap}",
         dark = variables(&style::DARK),

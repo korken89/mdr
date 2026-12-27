@@ -17,6 +17,7 @@ use ratatui_image::Resize;
 use ratatui_image::picker::Picker;
 use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 
+use crate::core::svg::Scheme;
 use crate::core::toc::{self, TocEntry};
 use crate::core::watcher::Watch;
 
@@ -1510,8 +1511,12 @@ fn load_image_from_data_uri(uri: &str) -> Result<image::DynamicImage, Box<dyn st
 fn rasterize_svg(svg_data: &str) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
     // Shared, so the resolver that refuses an SVG's own file
     // references is the one every rasteriser uses.
-    let options = crate::core::svg::options();
-    let tree = usvg::Tree::from_str(svg_data, &options)?;
+    let scheme = if syntax_is_light().load(std::sync::atomic::Ordering::Relaxed) {
+        Scheme::Light
+    } else {
+        Scheme::Dark
+    };
+    let tree = crate::core::svg::parse(svg_data, scheme)?;
     let size = tree.size();
     let (svg_w, svg_h) = (size.width(), size.height());
 

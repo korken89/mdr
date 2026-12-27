@@ -9,6 +9,7 @@ use wry::WebViewBuilder;
 use crate::core::links::NavDecision;
 use crate::core::markdown::{github_css, parse_markdown};
 use crate::core::sanitize::sanitize_document_html;
+use crate::core::svg::Scheme;
 use crate::core::toc;
 use crate::vlog;
 
@@ -340,12 +341,24 @@ fn resolve_local_images(html: &str, base_dir: &std::path::Path) -> String {
                 .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
             vlog!("    is_svg={}", is_svg);
             if is_svg {
-                match rasterize_svg_to_png_data_uri(&abs_path) {
-                    Ok(png_data_uri) => {
+                match rasterize_svg_for_page(&abs_path) {
+                    Ok((png_data_uri, dark)) => {
                         vlog!("    → SVG rasterized to PNG ({} bytes)", png_data_uri.len());
-                        return re_src
-                            .replace(full_tag, format!("src=\"{png_data_uri}\"").as_str())
-                            .to_string();
+                        let tag = |src: &str| {
+                            re_src
+                                .replace(full_tag, format!("src=\"{src}\"").as_str())
+                                .to_string()
+                        };
+                        // The page shows one of the two, because the scheme can
+                        // still change: by `t`, by the system, or by whoever
+                        // opens an exported page.
+                        return match dark {
+                            Some(dark) => {
+                                for_scheme(&tag(&png_data_uri), Scheme::Light)
+                                    + &for_scheme(&tag(&dark), Scheme::Dark)
+                            }
+                            None => tag(&png_data_uri),
+                        };
                     }
                     Err(e) => {
                         vlog!("    → SVG rasterization FAILED: {}", e);
@@ -516,16 +529,34 @@ const HIGHLIGHT_CSS: &str = concat!(
     "}"
 );
 
-/// Rasterize an SVG file to PNG and return as a base64 data URI.
+/// Mark an `<img>` tag as the version shown in `scheme` only.
+fn for_scheme(tag: &str, scheme: Scheme) -> String {
+    let name = scheme.name();
+    tag.replacen("<img", &format!(r#"<img data-mdr-scheme="{name}""#), 1)
+}
+
+/// Rasterize an SVG file for the page: the light version, and the dark one when
+/// it has its own.
+fn rasterize_svg_for_page(
+    path: &std::path::Path,
+) -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
+    let svg_data = std::fs::read_to_string(path)?;
+    let light = rasterize_svg_to_png_data_uri(&svg_data, Scheme::Light)?;
+    let dark = crate::core::svg::follows_scheme(&svg_data)
+        .then(|| rasterize_svg_to_png_data_uri(&svg_data, Scheme::Dark))
+        .transpose()?;
+    Ok((light, dark))
+}
+
+/// Rasterize an SVG to PNG and return as a base64 data URI.
 /// This is safer than inlining SVG because SVG can contain scripts, links, and styles
 /// that would execute in the page context and cause unwanted navigation/requests.
 /// Returns Err if the file is not a valid SVG (e.g., an HTML page saved with .svg extension).
 fn rasterize_svg_to_png_data_uri(
-    path: &std::path::Path,
+    svg_data: &str,
+    scheme: Scheme,
 ) -> Result<String, Box<dyn std::error::Error>> {
     use base64::Engine;
-
-    let svg_data = std::fs::read_to_string(path)?;
 
     // Reject files that aren't actually SVG (e.g. HTML pages saved with .svg extension)
     let trimmed = svg_data.trim_start();
@@ -543,8 +574,7 @@ fn rasterize_svg_to_png_data_uri(
     // Reuse font database across calls
     // Shared, so the resolver that refuses an SVG's own file
     // references is the one every rasteriser uses.
-    let options = crate::core::svg::options();
-    let tree = usvg::Tree::from_str(&svg_data, &options)?;
+    let tree = crate::core::svg::parse(svg_data, scheme)?;
     let size = tree.size();
     let svg_w = size.width();
     let svg_h = size.height();
@@ -941,7 +971,9 @@ document.querySelector('.sidebar').addEventListener('click', function(e) {{
 
     function open(el) {{
         content.innerHTML = '';
-        content.appendChild(el.cloneNode(true));
+        var copy = el.cloneNode(true);
+        copy.removeAttribute('data-mdr-scheme');
+        content.appendChild(copy);
         overlay.style.display = 'flex';
     }}
 
@@ -949,6 +981,8 @@ document.querySelector('.sidebar').addEventListener('click', function(e) {{
         if (el.closest('.expandable') || el.closest('#expand-overlay')) return;
         var w = document.createElement('div');
         w.className = 'expandable';
+        // The box of a hidden image hides with it.
+        if (el.dataset.mdrScheme) w.dataset.mdrScheme = el.dataset.mdrScheme;
         el.parentNode.insertBefore(w, el);
         w.appendChild(el);
         var btn = document.createElement('button');
@@ -1764,6 +1798,40 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_that_follows_the_scheme_carries_both_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>@media (prefers-color-scheme: dark){rect{fill:white}}</style><rect width="4" height="4"/></svg>"#,
+        )
+        .unwrap();
+        let (light, dark) = rasterize_svg_for_page(&dir.path().join("a.svg")).unwrap();
+        let dark = dark.expect("a dark version of its own");
+
+        // An attribute that only mentions a style, and a style without quotes.
+        let attributes = r#"alt="style='x'" style=width:9px"#;
+        let body = resolve_local_images(&format!(r#"<img src="a.svg" {attributes}>"#), dir.path());
+        assert_eq!(
+            body,
+            format!(
+                r#"<img data-mdr-scheme="light" src="{light}" {attributes}><img data-mdr-scheme="dark" src="{dark}" {attributes}>"#
+            )
+        );
+
+        let html = build_html(&body, &[]);
+        assert_eq!(html.matches("<img data-mdr-scheme=").count(), 2);
+        // Forced or flipped by hand, in either direction.
+        for rule in [
+            r#"html[data-theme="dark"] [data-mdr-scheme="light"] { display: none; }"#,
+            r#"html[data-theme="dark"] [data-mdr-scheme="dark"] { display: revert; }"#,
+            r#"html[data-theme="light"] [data-mdr-scheme="dark"] { display: none; }"#,
+            r#"html[data-theme="light"] [data-mdr-scheme="light"] { display: revert; }"#,
+        ] {
+            assert!(html.contains(rule), "missing {rule}");
+        }
+    }
+
+    #[test]
     fn resolve_local_images_svg_with_links_is_safe() {
         // SVGs with <a> tags must NOT be inlined (they cause navigation)
         let dir = std::env::temp_dir().join("mdr_test_webview_svg_links");
@@ -1998,7 +2066,7 @@ mod tests {
         let path = dir.join("test.svg");
         std::fs::write(&path, svg).unwrap();
 
-        let result = rasterize_svg_to_png_data_uri(&path).unwrap();
+        let result = rasterize_svg_for_page(&path).unwrap().0;
         assert!(result.starts_with("data:image/png;base64,"));
 
         let _ = std::fs::remove_dir_all(&dir);
