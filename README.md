@@ -258,8 +258,8 @@ themes stay legible whatever the terminal is set to.
 - **Dark/Light theme** — follows the OS by default; `--theme dark|light` (or
   `theme` in the config file) settles it. In `gui` and `web` it picks the whole
   palette; in `tui` the terminal owns its own colours, so it selects the syntax
-  highlighting of code blocks and nothing more. `t` flips the scheme live in
-  every backend
+  highlighting of code blocks and the version of an SVG image. `t` flips the
+  scheme live in every backend
 - **Zoom** — `--zoom 1.5` (or `zoom` in the config file) draws the text half
   again as big in `gui` and `web`, between a quarter and five times the normal
   size. The column grows with it, so the same number of characters fits on a
@@ -292,6 +292,10 @@ below.
 - **Remote images** (`http`/`https`, typically README badges) are downloaded
   once, cached for the lifetime of the process, and embedded as `data:` URIs.
   Responses larger than 16 MB are ignored.
+- **SVG images** follow the scheme when they have a `@media
+  (prefers-color-scheme: dark)` or `light` block in their `<style>`. A query
+  with more conditions is ignored. `web` does not apply `--theme` or `t` to a
+  remote SVG or one embedded as a `data:` URI.
 - `mdr --offline file.md` disables every network access; remote images are then
   left unresolved. The same can be set permanently with `offline #true` in the
   config file.

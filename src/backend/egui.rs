@@ -1,8 +1,10 @@
 use eframe::egui;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::mermaid::preprocess_mermaid_for_egui;
+use crate::core::svg::Scheme;
 use crate::core::toc::{self, TocEntry};
 use crate::core::watcher::Watch;
 
@@ -1268,6 +1270,13 @@ fn apply_style(ctx: &egui::Context) {
     }
 }
 
+/// Whether images are drawn for a dark window. They are baked into the document
+/// deep inside its rewriting, which carries no application state.
+static IMAGES_ARE_DARK: AtomicBool = AtomicBool::new(true);
+
+/// Whether an image drawn so far depends on the scheme.
+static IMAGES_FOLLOW_SCHEME: AtomicBool = AtomicBool::new(false);
+
 pub fn run(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     // A directory is browsed, not read: the first document in it is opened,
     // and the sidebar lists them all.
@@ -1576,8 +1585,12 @@ impl eframe::App for MdrApp {
         // characters fits on a line.
         ctx.set_zoom_factor(self.zoom);
 
-        // Check for file changes
-        if self.watch.changes().try_recv().is_ok() {
+        // Check for file changes, and for a theme the images were not drawn for
+        let dark = ctx.theme() == egui::Theme::Dark;
+        let flipped = IMAGES_ARE_DARK.swap(dark, Ordering::Relaxed) != dark;
+        if (flipped && IMAGES_FOLLOW_SCHEME.load(Ordering::Relaxed))
+            || self.watch.changes().try_recv().is_ok()
+        {
             while self.watch.changes().try_recv().is_ok() {}
             if let Ok(content) = std::fs::read_to_string(&self.file_path) {
                 self.install_markdown(&content);
@@ -2216,8 +2229,15 @@ fn rasterize_svg_data(
 
     // Shared, so the resolver that refuses an SVG's own file
     // references is the one every rasteriser uses.
-    let options = crate::core::svg::options();
-    let tree = usvg::Tree::from_str(svg_data, &options)?;
+    let scheme = if IMAGES_ARE_DARK.load(Ordering::Relaxed) {
+        Scheme::Dark
+    } else {
+        Scheme::Light
+    };
+    let tree = crate::core::svg::parse(svg_data, scheme)?;
+    if crate::core::svg::follows_scheme(svg_data) {
+        IMAGES_FOLLOW_SCHEME.store(true, Ordering::Relaxed);
+    }
     let size = tree.size();
     let svg_w = size.width();
     let svg_h = size.height();
@@ -2700,6 +2720,20 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(svg);
         let out = raster_data_uri(&format!("data:image/svg+xml;base64,{encoded}"), None);
         assert!(out.starts_with("data:image/png;base64,"), "got {out}");
+    }
+
+    #[test]
+    fn an_svg_is_drawn_for_the_theme_of_the_window() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><style>@media (prefers-color-scheme: light){rect{fill:white}}</style><rect width="8" height="8"/></svg>"#;
+        let dark = rasterize_svg_data(svg, None).unwrap();
+        IMAGES_ARE_DARK.store(false, Ordering::Relaxed);
+        let light = rasterize_svg_data(svg, None).unwrap();
+        IMAGES_ARE_DARK.store(true, Ordering::Relaxed);
+        assert_ne!(dark, light);
+        assert!(
+            IMAGES_FOLLOW_SCHEME.load(Ordering::Relaxed),
+            "a change of theme has to rebuild the document"
+        );
     }
 
     #[test]

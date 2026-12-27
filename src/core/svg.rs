@@ -13,6 +13,7 @@
 //! so a picture embedded in the SVG as a `data:` URI still draws — that is the
 //! author's own bytes, already inside the file mdr checked.
 
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 /// The system fonts, loaded once for the whole process rather than once per
@@ -46,8 +47,118 @@ pub fn options() -> usvg::Options<'static> {
     options
 }
 
+/// The colour scheme a drawing is rasterised for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Dark,
+    Light,
+}
+
+impl Scheme {
+    /// The scheme as CSS spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// Whether the drawing may look different in the two schemes.
+pub fn follows_scheme(svg: &str) -> bool {
+    svg.contains("prefers-color-scheme")
+}
+
+/// Parse a drawing as it looks in `scheme`, with [`options`].
+pub fn parse(svg: &str, scheme: Scheme) -> Result<usvg::Tree, usvg::Error> {
+    usvg::Tree::from_str(&apply_scheme(svg, scheme), &options())
+}
+
+/// Unwrap the `@media (prefers-color-scheme: …)` blocks that match `scheme`.
+///
+/// usvg skips every at-rule. The rules are unwrapped where they stand, because
+/// a sheet passed through `usvg::Options` loses to the drawing's own rules.
+/// A query with any other condition stays as it is, and so stays skipped.
+fn apply_scheme(svg: &str, scheme: Scheme) -> Cow<'_, str> {
+    if !follows_scheme(svg) {
+        return svg.into();
+    }
+    let name = scheme.name();
+    let style = regex::Regex::new(r"(?s)<(?:\w+:)?style\b.*?</(?:\w+:)?style").unwrap();
+    // The block holds plain rules, so its braces nest one level deep.
+    let block = regex::Regex::new(&format!(
+        r"(?i)@media\s*\(\s*prefers-color-scheme\s*:\s*{name}\s*\)\s*\{{((?:[^{{}}]|\{{[^{{}}]*\}})*)\}}"
+    ))
+    .unwrap();
+    style.replace_all(svg, |css: &regex::Captures| {
+        block.replace_all(&css[0], "$1").into_owned()
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{Scheme, apply_scheme, parse};
+
+    /// The colour in the middle of a 10x10 drawing.
+    fn centre(svg: &str, scheme: Scheme) -> [u8; 3] {
+        let tree = parse(svg, scheme).expect("a valid SVG");
+        let mut pixmap = tiny_skia::Pixmap::new(10, 10).unwrap();
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+        );
+        let pixel = pixmap.pixel(5, 5).unwrap();
+        [pixel.red(), pixel.green(), pixel.blue()]
+    }
+
+    fn square(css: &str) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>{css}</style><rect class="a" width="10" height="10"/></svg>"#
+        )
+    }
+
+    #[test]
+    fn a_media_block_applies_in_its_own_scheme_only() {
+        // The base rule comes first, as it usually does: the block has to win
+        // over it, which a sheet injected through `usvg::Options` does not.
+        let svg = square(
+            ".a{fill:#ff0000} @media (prefers-color-scheme: dark){.b{fill:none}.a{fill:#00ff00}} \
+             @media(prefers-color-scheme:light) { .a { fill: #0000ff } }",
+        );
+        assert_eq!(centre(&svg, Scheme::Dark), [0, 255, 0]);
+        assert_eq!(centre(&svg, Scheme::Light), [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_filter_in_a_media_block_recolours_the_shape() {
+        let svg = square("@media (prefers-color-scheme: dark){rect{filter:invert(100%)}}");
+        assert_eq!(centre(&svg, Scheme::Dark), [255, 255, 255]);
+        assert_eq!(centre(&svg, Scheme::Light), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_prefixed_style_element_is_read_too() {
+        let svg = r#"<svg:svg xmlns:svg="http://www.w3.org/2000/svg" width="10" height="10"><svg:style>@media (prefers-color-scheme: dark){rect{fill:white}}</svg:style><svg:rect width="10" height="10"/></svg:svg>"#;
+        assert_eq!(centre(svg, Scheme::Dark), [255, 255, 255]);
+        assert_eq!(centre(svg, Scheme::Light), [0, 0, 0]);
+    }
+
+    #[test]
+    fn everything_else_in_a_drawing_is_left_alone() {
+        for svg in [
+            square(".a{fill:red}"),
+            square("@media print{.a{fill:red}}"),
+            square("@media (prefers-color-scheme: dark) and (min-width: 1px){.a{fill:red}}"),
+            // Never closed.
+            square("@media (prefers-color-scheme: dark){.a{fill:red}"),
+            // Text that only talks about a media query.
+            "<svg><text>@media (prefers-color-scheme: dark){a}</text></svg>".to_string(),
+        ] {
+            assert_eq!(apply_scheme(&svg, Scheme::Dark), svg);
+        }
+    }
+
     /// A 1x1 transparent PNG, decoded from the base64 below.
     const ONE_PIXEL_PNG: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
